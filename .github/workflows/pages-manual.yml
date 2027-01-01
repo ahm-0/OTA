@@ -1,0 +1,172 @@
+name: Publish OTA Pages
+
+# One manual workflow that, on every publish:
+#   1. Squashes main into a single commit (identical files) if needed,
+#      then re-runs itself so the deployment belongs to that clean commit.
+#   2. Publishes GitHub Pages.
+#   3. Deletes old github-pages deployments, keeping the active one.
+#   4. Deletes all old workflow runs in Actions, keeping only this run.
+# Paste this over .github/workflows/pages-manual.yml (keep that file name).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  deployments: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      squashed: ${{ steps.squash.outputs.squashed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Squash commit history if needed
+        id: squash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          old_sha="$(git rev-parse HEAD)"
+          old_tree="$(git rev-parse 'HEAD^{tree}')"
+          commit_count="$(git rev-list --count HEAD)"
+          echo "main: $old_sha ($commit_count commits)"
+
+          if [ "$commit_count" -eq 1 ]; then
+            echo "History is already a single commit."
+            echo "squashed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          version="$(python3 -c "import json; print(json.load(open('ota-version.json')).get('version', ''))" 2>/dev/null || true)"
+          if [ -n "$version" ]; then
+            message="OTA $version"
+          else
+            message="OTA package"
+          fi
+
+          # The orphan branch keeps the exact index/tree of main.
+          # Do not run git add -A here: the tree must stay byte-for-byte identical.
+          git checkout --orphan clean-history
+          git commit -m "$message"
+
+          new_tree="$(git rev-parse 'HEAD^{tree}')"
+          if [ "$old_tree" != "$new_tree" ]; then
+            echo "::error::Tree mismatch. Aborting before any push."
+            exit 1
+          fi
+          git diff --quiet "$old_sha" HEAD
+
+          # Keep an identical copy of the workflow files on a temporary branch
+          # during the force push, then delete it. This avoids GitHub rejecting
+          # the push because the new root commit contains workflow files.
+          keepalive="clean-history-keepalive-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            git push origin --delete "$keepalive" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          git push origin "$old_sha:refs/heads/$keepalive"
+          git push --force-with-lease="main:$old_sha" origin HEAD:main
+
+          cleanup
+          trap - EXIT
+
+          echo "History squashed into one commit: $(git rev-parse HEAD) ($message)"
+          echo "squashed=true" >> "$GITHUB_OUTPUT"
+
+          # Re-run this workflow on the clean commit so the Pages deployment
+          # is created from it, not from the old history.
+          gh api -X POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/pages-manual.yml/dispatches" \
+            -f ref=main
+          echo "Publish run dispatched on the clean commit."
+
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.squashed != 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: '.'
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Delete old Pages deployments
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Keep the newest deployment and any whose latest state is
+          # success (the active site); delete the older inactive ones.
+          ids="$(gh api "repos/${GITHUB_REPOSITORY}/deployments?environment=github-pages&per_page=100" --jq '.[1:] | .[].id' 2>/dev/null || true)"
+          for id in $ids; do
+            state="$(gh api "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses?per_page=1" --jq '.[0].state // ""' 2>/dev/null || true)"
+            case "$state" in
+              success|queued|pending|in_progress)
+                echo "Keeping deployment $id (state: $state)."
+                continue
+                ;;
+            esac
+            if [ "$state" != "inactive" ]; then
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses" -f state=inactive >/dev/null 2>&1 || true
+            fi
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/deployments/${id}" >/dev/null 2>&1; then
+              echo "Deleted old deployment $id."
+            else
+              echo "::warning::Could not delete old deployment $id."
+            fi
+          done
+
+      - name: Delete old workflow runs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Delete every completed workflow run in the repository except
+          # this one. Runs still queued or in progress are skipped and
+          # will be cleaned up on the next publish.
+          ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.id != ${CURRENT_RUN_ID} and .status == \"completed\") | .id" 2>/dev/null || true)"
+          if [ -z "$ids" ]; then
+            echo "No old workflow runs to delete."
+            exit 0
+          fi
+          for id in $ids; do
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${id}" >/dev/null 2>&1; then
+              echo "Deleted old workflow run $id."
+            else
+              echo "::warning::Could not delete old workflow run $id."
+            fi
+          done
